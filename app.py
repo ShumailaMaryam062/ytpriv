@@ -759,10 +759,11 @@ class UnifiedCommentFetcher:
         }
 
     def fetch_multiple_queries_aggregated(self, queries, target_total_comments=50000):
-        """Fetch comments for multiple queries and aggregate unique results"""
-        print(f"🚀 STARTING MULTI-QUERY AGGREGATION")
+        """Fetch comments for multiple queries and aggregate unique results using parallel execution"""
+        print(f"🚀 STARTING MULTI-QUERY AGGREGATION (PARALLEL)")
         print(f"📋 Total queries to process: {len(queries)}")
         print(f"🎯 Target unique comments: {target_total_comments}")
+        print(f"⚡ Using parallel execution with ThreadPoolExecutor")
 
         all_unique_comments = {}
         all_videos_data = []
@@ -772,86 +773,143 @@ class UnifiedCommentFetcher:
         failed_queries = 0
         query_results = []
 
-        for i, query in enumerate(queries, 1):
-            print(f"\n{'='*60}")
-            print(f"🔄 PROCESSING QUERY {i}/{len(queries)}")
-            print(f"📝 Query: '{query}'")
-            print(f"{'='*60}")
+        def process_single_query(query_info):
+            """Process a single query and return results"""
+            query, index = query_info
+            print(f"🔄 STARTING QUERY {index}/{len(queries)}: '{query}'")
 
             try:
                 # Fetch comments for this specific query
                 query_result = self.fetch_all_comments_parallel(
                     query=query,
-                    min_total_comments=max(5000, target_total_comments // len(queries)),  # Distribute target
-                    max_retries=2  # Reduce retries per query to speed up
+                    min_total_comments=max(1000, target_total_comments // len(queries)),  # Reduced target per query
+                    max_retries=1  # Reduce retries to speed up and reduce memory usage
                 )
 
                 if query_result['videos']:
                     # Extract unique comments from this query
                     query_unique, query_unique_count, query_replies = self.get_unique_comments_unified(query_result['videos'])
 
-                    # Add to global unique comments (avoiding duplicates)
-                    new_unique_count = 0
-                    for comment in query_unique:
-                        comment_text = comment['text'].strip()
-                        if comment_text not in all_unique_comments:
-                            all_unique_comments[comment_text] = comment
-                            new_unique_count += 1
-
-                    # Add video data
-                    all_videos_data.extend(query_result['videos'])
-
-                    # Update totals
-                    total_processed_comments += query_result['total_comments']
-                    total_processed_replies += query_result['total_replies']
-
-                    query_results.append({
+                    result = {
                         'query': query,
                         'status': 'success',
+                        'videos': query_result['videos'],
                         'total_comments': query_result['total_comments'],
                         'total_replies': query_result['total_replies'],
-                        'unique_comments': query_unique_count,
-                        'new_unique_comments': new_unique_count,
+                        'unique_comments': query_unique,
+                        'unique_count': query_unique_count,
+                        'replies_count': query_replies,
                         'sources': query_result['sources'],
                         'attempts': query_result['attempts_made']
-                    })
+                    }
 
-                    successful_queries += 1
-                    current_unique_total = len(all_unique_comments)
-
-                    print(f"✅ Query {i} completed successfully!")
+                    print(f"✅ Query {index} completed successfully!")
                     print(f"   📊 Comments: {query_result['total_comments']}, Replies: {query_result['total_replies']}")
                     print(f"   🎯 Unique from this query: {query_unique_count}")
-                    print(f"   🆕 New unique added: {new_unique_count}")
-                    print(f"   📈 Global unique total: {current_unique_total}")
 
-                    # Check if we've reached the target
-                    if current_unique_total >= target_total_comments:
-                        print(f"🎉 TARGET REACHED! {current_unique_total} unique comments collected")
-                        break
-
+                    return result
                 else:
-                    print(f"❌ Query {i} failed - no data collected")
+                    print(f"❌ Query {index} failed - no data collected")
+                    return {
+                        'query': query,
+                        'status': 'failed',
+                        'error': 'No data collected',
+                        'videos': [],
+                        'total_comments': 0,
+                        'total_replies': 0,
+                        'unique_comments': [],
+                        'unique_count': 0,
+                        'replies_count': 0
+                    }
+
+            except Exception as e:
+                print(f"❌ Query {index} crashed: {e}")
+                return {
+                    'query': query,
+                    'status': 'error',
+                    'error': str(e),
+                    'videos': [],
+                    'total_comments': 0,
+                    'total_replies': 0,
+                    'unique_comments': [],
+                    'unique_count': 0,
+                    'replies_count': 0
+                }
+
+        # Prepare query info with indices
+        query_info_list = [(query, i) for i, query in enumerate(queries, 1)]
+
+        # Execute queries in parallel with memory management
+        max_workers = min(2, len(queries))  # Further reduced to 2 concurrent workers for stability
+        print(f"🔧 Using {max_workers} concurrent workers for stability")
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # Submit all queries
+            future_to_query = {executor.submit(process_single_query, qinfo): qinfo for qinfo in query_info_list}
+
+            # Process results as they complete
+            for future in as_completed(future_to_query):
+                query_info = future_to_query[future]
+                query, index = query_info
+
+                try:
+                    result = future.result(timeout=300)  # 5 minute timeout per query
+
+                    if result['status'] == 'success':
+                        # Add to global unique comments (avoiding duplicates)
+                        new_unique_count = 0
+                        for comment in result['unique_comments']:
+                            comment_text = comment['text'].strip()
+                            if comment_text not in all_unique_comments:
+                                all_unique_comments[comment_text] = comment
+                                new_unique_count += 1
+
+                        # Add video data
+                        all_videos_data.extend(result['videos'])
+
+                        # Update totals
+                        total_processed_comments += result['total_comments']
+                        total_processed_replies += result['total_replies']
+
+                        query_results.append({
+                            'query': result['query'],
+                            'status': 'success',
+                            'total_comments': result['total_comments'],
+                            'total_replies': result['total_replies'],
+                            'unique_comments': result['unique_count'],
+                            'new_unique_comments': new_unique_count,
+                            'sources': result['sources'],
+                            'attempts': result['attempts']
+                        })
+
+                        successful_queries += 1
+
+                        current_unique_total = len(all_unique_comments)
+                        print(f"   🆕 New unique added: {new_unique_count}")
+                        print(f"   📈 Global unique total: {current_unique_total}")
+
+                        # Check if we've reached the target
+                        if current_unique_total >= target_total_comments:
+                            print(f"🎉 TARGET REACHED! {current_unique_total} unique comments collected")
+                            # Note: In parallel execution, we can't break early like in sequential
+                            # All submitted tasks will complete, but we can stop processing new ones
+                            break
+
+                    else:
+                        failed_queries += 1
+                        query_results.append({
+                            'query': result['query'],
+                            'status': result['status'],
+                            'error': result.get('error', 'Unknown error')
+                        })
+
+                except Exception as e:
+                    print(f"❌ Error processing result for query '{query}': {e}")
                     failed_queries += 1
                     query_results.append({
                         'query': query,
-                        'status': 'failed',
-                        'error': 'No data collected'
+                        'status': 'error',
+                        'error': str(e)
                     })
-
-            except Exception as e:
-                print(f"❌ Query {i} crashed: {e}")
-                failed_queries += 1
-                query_results.append({
-                    'query': query,
-                    'status': 'error',
-                    'error': str(e)
-                })
-
-            # Brief pause between queries to avoid rate limits
-            if i < len(queries):
-                print(f"⏳ Pausing 2 seconds before next query...")
-                time.sleep(2)
 
         # Final results
         final_unique_comments = list(all_unique_comments.values())
@@ -867,7 +925,13 @@ class UnifiedCommentFetcher:
         print(f"   💬 Total comments processed: {total_processed_comments}")
         print(f"   🔄 Total replies processed: {total_processed_replies}")
         print(f"   🎯 Final unique comments: {final_unique_count}")
-        print(f"   📈 Target achieved: {'✅ YES' if final_unique_count >= target_total_comments else '❌ NO'}")
+        print(f"   � Total videos collected: {len(all_videos_data)}")
+        print(f"   �📈 Target achieved: {'✅ YES' if final_unique_count >= target_total_comments else '❌ NO'}")
+
+        # Debug: Check video structure
+        if all_videos_data:
+            sample_video = all_videos_data[0]
+            print(f"   🔍 Sample video structure: source={sample_video.get('source', 'N/A')}, comments={len(sample_video.get('comments', []))}")
 
         return {
             'videos': all_videos_data,
@@ -1146,32 +1210,6 @@ def mongodb_stats():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-@app.route('/test_filename', methods=['POST'])
-def test_filename():
-    """Test endpoint to verify filename generation"""
-    try:
-        data = request.get_json()
-        query = data.get('query', '').strip()
-
-        if not query:
-            return jsonify({'error': 'Please enter a query!'}), 400
-
-        print(f"Testing filename generation for query: {query}")
-
-        # Test the sanitization method directly
-        sanitized = query.replace(' ', '_')
-        sanitized = ''.join(c for c in sanitized if c.isalnum() or c in '_-')
-        if len(sanitized) > 50:
-            sanitized = sanitized[:50]
-        sanitized = sanitized.rstrip('_')
-        if not sanitized:
-            sanitized = "query"
-        sanitized = sanitized.lower()
-
-        batch_id = str(uuid.uuid4())[:8]
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f"data/{sanitized}_unified_{timestamp}_{batch_id}.json"
-
         print(f"Generated filename: {filename}")
 
         return jsonify({
@@ -1193,8 +1231,10 @@ def search():
         data = request.get_json()
         print(f"Received data: {data}")
         original_query = data.get('query', '').strip()
+        num_queries = int(data.get('num_queries', 20))
 
         print(f"Original Query: '{original_query}'")
+        print(f"Number of query variations requested: {num_queries}")
 
         if not original_query:
             print("ERROR: No query provided")
@@ -1203,8 +1243,8 @@ def search():
         print("🤖 Generating query variations with Gemini AI...")
         start_time = time.time()
 
-        # Generate 20 query variations using Gemini
-        query_variations = generate_query_variations(original_query, num_variations=20)
+        # Generate query variations using Gemini
+        query_variations = generate_query_variations(original_query, num_variations=num_queries)
 
         if not query_variations:
             return jsonify({'error': 'Failed to generate query variations!'}), 500
@@ -1262,6 +1302,11 @@ def search():
         youtube_videos = [v for v in aggregation_result['videos'] if v.get('source') == 'youtube']
         reddit_posts = [v for v in aggregation_result['videos'] if v.get('source') == 'reddit']
 
+        # Limit videos sent to frontend for performance (send only first 20)
+        max_videos_for_ui = 20
+        videos_for_ui = aggregation_result['videos'][:max_videos_for_ui]
+        total_videos_available = len(aggregation_result['videos'])
+
         result = {
             'search_query': original_query,
             'query_variations_generated': len(query_variations),
@@ -1273,7 +1318,9 @@ def search():
             'total_replies': total_replies,
             'grand_total': grand_total,
             'unique_comments': unique_count,
-            'videos': aggregation_result['videos'],
+            'videos': videos_for_ui,  # Limited for UI performance
+            'total_videos_available': total_videos_available,
+            'videos_shown_in_ui': len(videos_for_ui),
             'saved_to': save_result,
             'storage_type': 'mongodb',
             'target_achieved': aggregation_result['target_achieved'],
@@ -1360,5 +1407,50 @@ def list_batches():
         print(f"Error listing batches: {e}")
         return jsonify({'error': str(e)}), 500
 
+@app.route('/test_parallel', methods=['POST'])
+def test_parallel():
+    """Test endpoint for parallel query execution without API calls"""
+    try:
+        data = request.get_json()
+        num_queries = int(data.get('num_queries', 3))
+
+        print(f"Testing parallel execution with {num_queries} queries")
+
+        # Mock queries
+        queries = [f"test query {i+1}" for i in range(num_queries)]
+
+        # Test parallel execution with mock function
+        def mock_fetch(query):
+            import time
+            time.sleep(1)  # Simulate API call
+            return {
+                'query': query,
+                'status': 'success',
+                'comments': 100,
+                'replies': 50
+            }
+
+        results = []
+        with ThreadPoolExecutor(max_workers=min(5, num_queries)) as executor:
+            future_to_query = {executor.submit(mock_fetch, q): q for q in queries}
+            for future in as_completed(future_to_query):
+                query = future_to_query[future]
+                try:
+                    result = future.result()
+                    results.append(result)
+                    print(f"✅ Completed: {query}")
+                except Exception as e:
+                    print(f"❌ Failed: {query} - {e}")
+
+        return jsonify({
+            'status': 'success',
+            'message': f'Parallel execution test completed with {len(results)} results',
+            'results': results,
+            'total_time': 'simulated'
+        })
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(debug=True, use_reloader=False)
